@@ -168,6 +168,92 @@ class TestListCalendars(TestPlugin):
         assert "2 calendar(s)" in result["message"]
 
 
+class TestListEvents(TestPlugin):
+    """Test the list_events action."""
+
+    @patch.object(Plugin, "_get_calendars", return_value=[])
+    def test_list_events_no_calendars(self, mock_get, plugin, mock_context):
+        """Should handle no calendars."""
+        result = plugin.run("list_events", {}, mock_context)
+
+        assert result["status"] == "ok"
+        assert "No calendars" in result["message"]
+
+    @patch.object(Plugin, "_get_calendars")
+    def test_list_events_no_events(self, mock_get, plugin, mock_context):
+        """Should handle calendars with no events."""
+        mock_get.return_value = [
+            {"id": "1", "name": "Empty Cal", "url": "https://example.com/empty.ics", "events": []},
+        ]
+
+        result = plugin.run("list_events", {}, mock_context)
+
+        assert result["status"] == "ok"
+        assert "No events" in result["message"]
+
+    @patch.object(Plugin, "_get_calendars")
+    def test_list_events_shows_upcoming(self, mock_get, plugin, mock_context):
+        """Should show upcoming events sorted by date."""
+        mock_get.return_value = [
+            {
+                "id": "1",
+                "name": "Team A",
+                "url": "https://example.com/a.ics",
+                "events": [
+                    {"title": "Game 1", "start": "2099-02-15T19:00:00Z"},
+                    {"title": "Game 2", "start": "2099-02-20T18:00:00Z"},
+                ],
+            },
+            {
+                "id": "2",
+                "name": "Team B",
+                "url": "https://example.com/b.ics",
+                "events": [
+                    {"title": "Match X", "start": "2099-02-17T20:00:00Z"},
+                ],
+            },
+        ]
+
+        result = plugin.run("list_events", {}, mock_context)
+
+        assert result["status"] == "ok"
+        assert result["total_upcoming"] == 3
+        assert "Game 1" in result["message"]
+        assert "Match X" in result["message"]
+        assert "Game 2" in result["message"]
+        assert "[Team A]" in result["message"]
+        assert "[Team B]" in result["message"]
+
+    @patch.object(Plugin, "_get_calendars")
+    def test_list_events_filters_past(self, mock_get, plugin, mock_context):
+        """Should filter out past events."""
+        mock_get.return_value = [
+            {
+                "id": "1",
+                "name": "Team A",
+                "url": "https://example.com/a.ics",
+                "events": [
+                    {"title": "Past Game", "start": "2020-01-01T19:00:00Z"},
+                    {"title": "Future Game", "start": "2099-12-31T19:00:00Z"},
+                ],
+            },
+        ]
+
+        result = plugin.run("list_events", {}, mock_context)
+
+        assert result["status"] == "ok"
+        assert result["total_upcoming"] == 1
+        assert result["past_count"] == 1
+        assert "Future Game" in result["message"]
+        assert "Past Game" not in result["message"]
+        assert "1 past events not shown" in result["message"]
+
+    def test_list_events_action_in_actions_list(self, plugin):
+        """Should have list_events in actions list."""
+        action_ids = [a["id"] for a in plugin.actions]
+        assert "list_events" in action_ids
+
+
 class TestRemoveCalendar(TestPlugin):
     """Test the remove_calendar action."""
 

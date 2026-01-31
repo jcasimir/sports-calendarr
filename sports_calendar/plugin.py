@@ -20,7 +20,7 @@ CALENDARS_FILE = os.path.join(DATA_DIR, "sports_calendarr_calendars.json")
 
 class Plugin:
     name = "Sports Calendarr"
-    version = "0.1.4.0"
+    version = "0.1.5.0"
     description = "Automatic sports recording from ICS calendars"
 
     fields = [
@@ -66,6 +66,11 @@ class Plugin:
             "label": "Sync All Calendars",
             "description": "Fetch and parse events from all calendar URLs",
         },
+        {
+            "id": "list_events",
+            "label": "List Events",
+            "description": "Show upcoming events from all calendars",
+        },
     ]
 
     def run(self, action: str, params: dict, context: dict):
@@ -83,6 +88,9 @@ class Plugin:
 
         if action == "sync_calendars":
             return self._sync_calendars(logger)
+
+        if action == "list_events":
+            return self._list_events(logger)
 
         return {"status": "error", "message": f"Unknown action: {action}"}
 
@@ -212,6 +220,86 @@ class Plugin:
             "status": "ok",
             "message": "\n".join(lines),
             "calendars": calendars,
+        }
+
+    def _list_events(self, logger) -> dict:
+        """List upcoming events from all calendars."""
+        calendars = self._get_calendars(logger)
+
+        if not calendars:
+            return {
+                "status": "ok",
+                "message": "No calendars configured. Add one first.",
+                "events": [],
+            }
+
+        # Collect all events with their calendar name
+        all_events = []
+        for cal in calendars:
+            cal_name = cal.get("name", "Unknown")
+            for event in cal.get("events", []):
+                all_events.append({
+                    **event,
+                    "calendar": cal_name,
+                })
+
+        if not all_events:
+            return {
+                "status": "ok",
+                "message": "No events found. Try 'Sync All Calendars' first.",
+                "events": [],
+            }
+
+        # Sort by start time
+        all_events.sort(key=lambda e: e.get("start", ""))
+
+        # Filter to upcoming events only (from now onwards)
+        now = datetime.now(timezone.utc)
+        upcoming = []
+        past_count = 0
+        for event in all_events:
+            try:
+                start_str = event.get("start", "")
+                start_dt = datetime.fromisoformat(start_str.replace("Z", "+00:00"))
+                if start_dt >= now:
+                    upcoming.append(event)
+                else:
+                    past_count += 1
+            except Exception:
+                # If we can't parse the date, include it anyway
+                upcoming.append(event)
+
+        # Format for display
+        lines = [f"📅 {len(upcoming)} upcoming event(s):\n"]
+
+        for event in upcoming[:20]:  # Limit to 20 to avoid huge popups
+            title = event.get("title", "Untitled")
+            calendar = event.get("calendar", "")
+            start_str = event.get("start", "")
+
+            # Format the date nicely
+            try:
+                start_dt = datetime.fromisoformat(start_str.replace("Z", "+00:00"))
+                date_str = start_dt.strftime("%a %b %d, %H:%M UTC")
+            except Exception:
+                date_str = start_str
+
+            lines.append(f"• {date_str}: {title} [{calendar}]")
+
+        if len(upcoming) > 20:
+            lines.append(f"\n... and {len(upcoming) - 20} more events")
+
+        if past_count > 0:
+            lines.append(f"\n({past_count} past events not shown)")
+
+        logger.info(f"Sports Calendarr: Listed {len(upcoming)} upcoming events")
+
+        return {
+            "status": "ok",
+            "message": "\n".join(lines),
+            "events": upcoming,
+            "total_upcoming": len(upcoming),
+            "past_count": past_count,
         }
 
     def _remove_calendar(self, settings: dict, logger) -> dict:
