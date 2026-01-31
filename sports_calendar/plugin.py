@@ -20,7 +20,7 @@ CALENDARS_FILE = os.path.join(DATA_DIR, "sports_calendarr_calendars.json")
 
 class Plugin:
     name = "Sports Calendarr"
-    version = "0.1.3.0"
+    version = "0.1.4.0"
     description = "Automatic sports recording from ICS calendars"
 
     fields = [
@@ -163,9 +163,21 @@ class Plugin:
 
         logger.info(f"Sports Calendarr: Added calendar '{name}' ({url})")
 
+        # Automatically queue a sync to fetch events for the new calendar
+        sync_message = ""
+        try:
+            from sports_calendar.tasks import sync_calendars_task
+
+            task = sync_calendars_task.delay()
+            sync_message = f" Sync started (task: {task.id[:8]}...)."
+            logger.info(f"Sports Calendarr: Auto-queued sync task {task.id}")
+        except Exception as e:
+            logger.warning(f"Sports Calendarr: Could not auto-queue sync: {e}")
+            sync_message = " Use 'Sync All Calendars' to fetch events."
+
         return {
             "status": "ok",
-            "message": f"Added calendar '{name}'. Clear the fields above and click 'Sync All Calendars' to fetch events.",
+            "message": f"Added calendar '{name}'.{sync_message}",
             "calendar": new_calendar,
         }
 
