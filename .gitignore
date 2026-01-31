@@ -31,3 +31,4 @@ Thumbs.db
 
 # Local development
 docker-compose.yml
+dev-reload.sh
