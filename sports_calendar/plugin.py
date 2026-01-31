@@ -223,7 +223,7 @@ class Plugin:
         }
 
     def _list_events(self, logger) -> dict:
-        """List upcoming events from all calendars."""
+        """List the next upcoming event for each calendar."""
         calendars = self._get_calendars(logger)
 
         if not calendars:
@@ -233,46 +233,45 @@ class Plugin:
                 "events": [],
             }
 
-        # Collect all events with their calendar name
-        all_events = []
+        now = datetime.now(timezone.utc)
+        next_events = []
+
+        # Find the next upcoming event for each calendar
         for cal in calendars:
             cal_name = cal.get("name", "Unknown")
-            for event in cal.get("events", []):
-                all_events.append({
-                    **event,
+            events = cal.get("events", [])
+
+            # Filter to future events and sort by start time
+            upcoming_for_cal = []
+            for event in events:
+                try:
+                    start_str = event.get("start", "")
+                    start_dt = datetime.fromisoformat(start_str.replace("Z", "+00:00"))
+                    if start_dt >= now:
+                        upcoming_for_cal.append((start_dt, event))
+                except Exception:
+                    pass
+
+            if upcoming_for_cal:
+                # Sort by start time and take the first one
+                upcoming_for_cal.sort(key=lambda x: x[0])
+                next_event = upcoming_for_cal[0][1]
+                next_events.append({
+                    **next_event,
                     "calendar": cal_name,
                 })
 
-        if not all_events:
+        if not next_events:
             return {
                 "status": "ok",
-                "message": "No events found. Try 'Sync All Calendars' first.",
+                "message": "No upcoming events found. Try 'Sync All Calendars' first.",
                 "events": [],
             }
 
-        # Sort by start time
-        all_events.sort(key=lambda e: e.get("start", ""))
+        # Format for display - one bullet per calendar
+        lines = ["📅 Next Events:\n"]
 
-        # Filter to upcoming events only (from now onwards)
-        now = datetime.now(timezone.utc)
-        upcoming = []
-        past_count = 0
-        for event in all_events:
-            try:
-                start_str = event.get("start", "")
-                start_dt = datetime.fromisoformat(start_str.replace("Z", "+00:00"))
-                if start_dt >= now:
-                    upcoming.append(event)
-                else:
-                    past_count += 1
-            except Exception:
-                # If we can't parse the date, include it anyway
-                upcoming.append(event)
-
-        # Format for display
-        lines = [f"📅 {len(upcoming)} upcoming event(s):\n"]
-
-        for event in upcoming[:20]:  # Limit to 20 to avoid huge popups
+        for event in next_events:
             title = event.get("title", "Untitled")
             calendar = event.get("calendar", "")
             start_str = event.get("start", "")
@@ -284,22 +283,15 @@ class Plugin:
             except Exception:
                 date_str = start_str
 
-            lines.append(f"• {date_str}: {title} [{calendar}]")
+            lines.append(f"• {calendar}: {date_str}")
+            lines.append(f"  {title}\n")
 
-        if len(upcoming) > 20:
-            lines.append(f"\n... and {len(upcoming) - 20} more events")
-
-        if past_count > 0:
-            lines.append(f"\n({past_count} past events not shown)")
-
-        logger.info(f"Sports Calendarr: Listed {len(upcoming)} upcoming events")
+        logger.info(f"Sports Calendarr: Listed next events for {len(next_events)} calendars")
 
         return {
             "status": "ok",
             "message": "\n".join(lines),
-            "events": upcoming,
-            "total_upcoming": len(upcoming),
-            "past_count": past_count,
+            "events": next_events,
         }
 
     def _remove_calendar(self, settings: dict, logger) -> dict:

@@ -189,11 +189,11 @@ class TestListEvents(TestPlugin):
         result = plugin.run("list_events", {}, mock_context)
 
         assert result["status"] == "ok"
-        assert "No events" in result["message"]
+        assert "No upcoming events" in result["message"]
 
     @patch.object(Plugin, "_get_calendars")
-    def test_list_events_shows_upcoming(self, mock_get, plugin, mock_context):
-        """Should show upcoming events sorted by date."""
+    def test_list_events_shows_next_per_calendar(self, mock_get, plugin, mock_context):
+        """Should show only the next upcoming event per calendar."""
         mock_get.return_value = [
             {
                 "id": "1",
@@ -217,12 +217,14 @@ class TestListEvents(TestPlugin):
         result = plugin.run("list_events", {}, mock_context)
 
         assert result["status"] == "ok"
-        assert result["total_upcoming"] == 3
+        # Should only have 2 events (one per calendar)
+        assert len(result["events"]) == 2
+        # Should show the earliest event for Team A (Game 1, not Game 2)
         assert "Game 1" in result["message"]
+        assert "Game 2" not in result["message"]
         assert "Match X" in result["message"]
-        assert "Game 2" in result["message"]
-        assert "[Team A]" in result["message"]
-        assert "[Team B]" in result["message"]
+        assert "Team A" in result["message"]
+        assert "Team B" in result["message"]
 
     @patch.object(Plugin, "_get_calendars")
     def test_list_events_filters_past(self, mock_get, plugin, mock_context):
@@ -242,11 +244,9 @@ class TestListEvents(TestPlugin):
         result = plugin.run("list_events", {}, mock_context)
 
         assert result["status"] == "ok"
-        assert result["total_upcoming"] == 1
-        assert result["past_count"] == 1
+        assert len(result["events"]) == 1
         assert "Future Game" in result["message"]
         assert "Past Game" not in result["message"]
-        assert "1 past events not shown" in result["message"]
 
     def test_list_events_action_in_actions_list(self, plugin):
         """Should have list_events in actions list."""
