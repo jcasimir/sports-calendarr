@@ -20,7 +20,7 @@ CALENDARS_FILE = os.path.join(DATA_DIR, "sports_calendarr_calendars.json")
 
 class Plugin:
     name = "Sports Calendarr"
-    version = "0.1.2.0"
+    version = "0.1.3.0"
     description = "Automatic sports recording from ICS calendars"
 
     fields = [
@@ -237,7 +237,7 @@ class Plugin:
         }
 
     def _sync_calendars(self, logger) -> dict:
-        """Fetch and parse events from all calendar URLs."""
+        """Dispatch calendar sync to Celery background task."""
         calendars = self._get_calendars(logger)
 
         if not calendars:
@@ -245,6 +245,28 @@ class Plugin:
                 "status": "ok",
                 "message": "No calendars to sync. Add one first.",
             }
+
+        # Import and dispatch the Celery task
+        try:
+            from sports_calendar.tasks import sync_calendars_task
+
+            task = sync_calendars_task.delay()
+            logger.info(f"Sports Calendarr: Dispatched sync task {task.id}")
+
+            return {
+                "status": "ok",
+                "message": f"Calendar sync started in background (task: {task.id[:8]}...). Check 'List Calendars' for results.",
+                "task_id": task.id,
+            }
+        except Exception as e:
+            logger.error(f"Sports Calendarr: Failed to dispatch sync task: {e}")
+            # Fall back to synchronous sync if Celery is unavailable
+            logger.info("Sports Calendarr: Falling back to synchronous sync")
+            return self._sync_calendars_sync(logger)
+
+    def _sync_calendars_sync(self, logger) -> dict:
+        """Synchronous fallback for calendar sync (used when Celery unavailable)."""
+        calendars = self._get_calendars(logger)
 
         results = []
         total_events = 0

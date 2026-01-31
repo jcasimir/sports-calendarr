@@ -407,11 +407,50 @@ class TestSyncCalendars(TestPlugin):
         assert result["status"] == "ok"
         assert "No calendars to sync" in result["message"]
 
+    @patch("sports_calendar.plugin.sync_calendars_task", create=True)
+    @patch.object(Plugin, "_get_calendars")
+    def test_sync_calendars_dispatches_celery_task(self, mock_get, mock_task, plugin, mock_context):
+        """Should dispatch Celery task when calendars exist."""
+        mock_get.return_value = [
+            {"id": "1", "name": "Team A", "url": "https://example.com/a.ics", "events": []},
+        ]
+        mock_task_instance = MagicMock()
+        mock_task_instance.id = "test-task-id-12345"
+        mock_task.delay.return_value = mock_task_instance
+
+        # Patch the import inside _sync_calendars
+        with patch.dict("sys.modules", {"sports_calendar.tasks": MagicMock(sync_calendars_task=mock_task)}):
+            result = plugin.run("sync_calendars", {}, mock_context)
+
+        assert result["status"] == "ok"
+        assert "background" in result["message"].lower()
+        assert "task_id" in result
+
+    @patch.object(Plugin, "_sync_calendars_sync")
+    @patch.object(Plugin, "_get_calendars")
+    def test_sync_calendars_falls_back_to_sync(self, mock_get, mock_sync_sync, plugin, mock_context):
+        """Should fall back to synchronous sync when Celery unavailable."""
+        mock_get.return_value = [
+            {"id": "1", "name": "Team A", "url": "https://example.com/a.ics", "events": []},
+        ]
+        mock_sync_sync.return_value = {"status": "ok", "message": "Sync complete"}
+
+        # Create a mock module that raises ImportError when sync_calendars_task is accessed
+        mock_module = MagicMock()
+        mock_module.sync_calendars_task.delay.side_effect = Exception("Celery not available")
+
+        # Force import to use our mock that raises an exception
+        with patch.dict("sys.modules", {"sports_calendar.tasks": mock_module}):
+            result = plugin.run("sync_calendars", {}, mock_context)
+
+        # Should have called the sync fallback
+        mock_sync_sync.assert_called_once()
+
     @patch.object(Plugin, "_save_calendars", return_value=True)
     @patch.object(Plugin, "_fetch_and_parse_ics")
     @patch.object(Plugin, "_get_calendars")
-    def test_sync_calendars_success(self, mock_get, mock_fetch, mock_save, plugin, mock_context):
-        """Should sync all calendars and store events."""
+    def test_sync_calendars_sync_success(self, mock_get, mock_fetch, mock_save, plugin, mock_context):
+        """Should sync all calendars synchronously (fallback method)."""
         mock_get.return_value = [
             {"id": "1", "name": "Team A", "url": "https://example.com/a.ics", "events": []},
             {"id": "2", "name": "Team B", "url": "https://example.com/b.ics", "events": []},
@@ -421,7 +460,7 @@ class TestSyncCalendars(TestPlugin):
             [{"title": "Game 2", "start": "2026-02-16T20:00:00Z"}, {"title": "Game 3", "start": "2026-02-17T18:00:00Z"}],
         ]
 
-        result = plugin.run("sync_calendars", {}, mock_context)
+        result = plugin._sync_calendars_sync(mock_context["logger"])
 
         assert result["status"] == "ok"
         assert "2 calendar(s)" in result["message"]
@@ -433,8 +472,8 @@ class TestSyncCalendars(TestPlugin):
     @patch.object(Plugin, "_save_calendars", return_value=True)
     @patch.object(Plugin, "_fetch_and_parse_ics")
     @patch.object(Plugin, "_get_calendars")
-    def test_sync_calendars_handles_fetch_error(self, mock_get, mock_fetch, mock_save, plugin, mock_context):
-        """Should report errors for individual calendar failures."""
+    def test_sync_calendars_sync_handles_fetch_error(self, mock_get, mock_fetch, mock_save, plugin, mock_context):
+        """Should report errors for individual calendar failures (sync fallback)."""
         mock_get.return_value = [
             {"id": "1", "name": "Good Calendar", "url": "https://example.com/good.ics", "events": []},
             {"id": "2", "name": "Bad Calendar", "url": "https://example.com/bad.ics", "events": []},
@@ -444,7 +483,7 @@ class TestSyncCalendars(TestPlugin):
             Exception("Connection timeout"),
         ]
 
-        result = plugin.run("sync_calendars", {}, mock_context)
+        result = plugin._sync_calendars_sync(mock_context["logger"])
 
         assert result["status"] == "ok"
         assert "Good Calendar" in result["message"]
@@ -476,3 +515,53 @@ END:VCALENDAR"""
         """Should have sync_calendars in actions list."""
         action_ids = [a["id"] for a in plugin.actions]
         assert "sync_calendars" in action_ids
+
+
+class TestCeleryTasks(TestPlugin):
+    """Test the Celery tasks module."""
+
+    @patch("sports_calendar.tasks.requests.get")
+    @patch("sports_calendar.tasks._save_calendars", return_value=True)
+    @patch("sports_calendar.tasks._get_calendars")
+    def test_sync_calendars_task(self, mock_get, mock_save, mock_requests):
+        """Should sync calendars in Celery task."""
+        from sports_calendar.tasks import sync_calendars_task
+
+        mock_get.return_value = [
+            {"id": "1", "name": "Team A", "url": "https://example.com/a.ics", "events": []},
+        ]
+        mock_response = MagicMock()
+        mock_response.text = """BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:test-1
+SUMMARY:Test Game
+DTSTART:20260215T190000Z
+END:VEVENT
+END:VCALENDAR"""
+        mock_response.raise_for_status = MagicMock()
+        mock_requests.return_value = mock_response
+
+        # Call the task function directly (not via Celery)
+        result = sync_calendars_task()
+
+        assert result["status"] == "ok"
+        assert result["calendars_synced"] == 1
+        assert result["total_events"] == 1
+        mock_save.assert_called_once()
+
+    def test_tasks_parse_ics(self):
+        """Should parse ICS content in tasks module."""
+        from sports_calendar.tasks import _parse_ics
+
+        ics_content = """BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:event-1
+SUMMARY:Game 1
+DTSTART:20260201T180000Z
+END:VEVENT
+END:VCALENDAR"""
+
+        events = _parse_ics(ics_content)
+
+        assert len(events) == 1
+        assert events[0]["title"] == "Game 1"
