@@ -7,8 +7,11 @@ find matching EPG programs and schedule recordings automatically.
 
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timezone
+
+import requests
 
 # Data file location (following pattern from other Dispatcharr plugins)
 DATA_DIR = "/data"
@@ -17,7 +20,7 @@ CALENDARS_FILE = os.path.join(DATA_DIR, "sports_calendarr_calendars.json")
 
 class Plugin:
     name = "Sports Calendarr"
-    version = "0.1.1.2"
+    version = "0.1.2.0"
     description = "Automatic sports recording from ICS calendars"
 
     fields = [
@@ -52,6 +55,16 @@ class Plugin:
             "id": "remove_calendar",
             "label": "Remove Calendar",
             "description": "Remove a calendar by name (set Calendar Name field first)",
+            "confirm": {
+                "required": True,
+                "title": "Remove Calendar?",
+                "message": "Are you sure you want to remove this calendar? This cannot be undone.",
+            },
+        },
+        {
+            "id": "sync_calendars",
+            "label": "Sync All Calendars",
+            "description": "Fetch and parse events from all calendar URLs",
         },
     ]
 
@@ -67,6 +80,9 @@ class Plugin:
 
         if action == "remove_calendar":
             return self._remove_calendar(settings, logger)
+
+        if action == "sync_calendars":
+            return self._sync_calendars(logger)
 
         return {"status": "error", "message": f"Unknown action: {action}"}
 
@@ -136,6 +152,8 @@ class Plugin:
             "name": name,
             "url": url,
             "added_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "events": [],
+            "last_synced": None,
         }
         calendars.append(new_calendar)
 
@@ -147,7 +165,7 @@ class Plugin:
 
         return {
             "status": "ok",
-            "message": f"Added calendar '{name}'",
+            "message": f"Added calendar '{name}'. Clear the fields above and click 'Sync All Calendars' to fetch events.",
             "calendar": new_calendar,
         }
 
@@ -165,7 +183,16 @@ class Plugin:
         # Format for display
         lines = [f"📅 {len(calendars)} calendar(s) configured:\n"]
         for cal in calendars:
-            lines.append(f"• {cal.get('name')} - {cal.get('url')}")
+            event_count = len(cal.get("events", []))
+            last_synced = cal.get("last_synced", "Never")
+            if last_synced and last_synced != "Never":
+                # Format the timestamp nicely
+                try:
+                    dt = datetime.fromisoformat(last_synced.replace("Z", "+00:00"))
+                    last_synced = dt.strftime("%Y-%m-%d %H:%M UTC")
+                except Exception:
+                    pass
+            lines.append(f"• {cal.get('name')} ({event_count} events, synced: {last_synced})")
 
         logger.info(f"Sports Calendarr: Listed {len(calendars)} calendars")
 
@@ -208,3 +235,123 @@ class Plugin:
             "status": "ok",
             "message": f"Removed calendar '{removed.get('name')}'",
         }
+
+    def _sync_calendars(self, logger) -> dict:
+        """Fetch and parse events from all calendar URLs."""
+        calendars = self._get_calendars(logger)
+
+        if not calendars:
+            return {
+                "status": "ok",
+                "message": "No calendars to sync. Add one first.",
+            }
+
+        results = []
+        total_events = 0
+
+        for cal in calendars:
+            try:
+                events = self._fetch_and_parse_ics(cal["url"], logger)
+                cal["events"] = events
+                cal["last_synced"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                total_events += len(events)
+                results.append(f"✓ {cal['name']}: {len(events)} events")
+                logger.info(f"Sports Calendarr: Synced {cal['name']} - {len(events)} events")
+            except Exception as e:
+                results.append(f"✗ {cal['name']}: Error - {str(e)}")
+                logger.error(f"Sports Calendarr: Failed to sync {cal['name']}: {e}")
+
+        # Save updated calendars
+        if not self._save_calendars(calendars, logger):
+            return {"status": "error", "message": "Failed to save synced calendars"}
+
+        message = f"Synced {len(calendars)} calendar(s), {total_events} total events:\n\n" + "\n".join(results)
+
+        return {
+            "status": "ok",
+            "message": message,
+            "calendars": calendars,
+        }
+
+    def _fetch_and_parse_ics(self, url: str, logger) -> list:
+        """Fetch an ICS file and parse events from it."""
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+
+        ics_content = response.text
+        return self._parse_ics(ics_content, logger)
+
+    def _parse_ics(self, ics_content: str, logger) -> list:
+        """Parse ICS content and extract VEVENT components."""
+        events = []
+
+        # Split into event blocks
+        event_blocks = re.split(r"BEGIN:VEVENT", ics_content)[1:]  # Skip header
+
+        for block in event_blocks:
+            block = "BEGIN:VEVENT" + block
+            end_idx = block.find("END:VEVENT")
+            if end_idx == -1:
+                continue
+            block = block[: end_idx + len("END:VEVENT")]
+
+            event = self._parse_vevent(block)
+            if event:
+                events.append(event)
+
+        # Sort by start time
+        events.sort(key=lambda e: e.get("start", ""))
+
+        return events
+
+    def _parse_vevent(self, block: str) -> dict:
+        """Parse a single VEVENT block into a dict."""
+        event = {}
+
+        # Extract common fields
+        patterns = {
+            "uid": r"UID:(.+)",
+            "summary": r"SUMMARY:(.+)",
+            "description": r"DESCRIPTION:(.+)",
+            "location": r"LOCATION:(.+)",
+            "dtstart": r"DTSTART(?:;[^:]*)?:(\d{8}T\d{6}Z?)",
+            "dtend": r"DTEND(?:;[^:]*)?:(\d{8}T\d{6}Z?)",
+        }
+
+        for field, pattern in patterns.items():
+            match = re.search(pattern, block, re.MULTILINE)
+            if match:
+                value = match.group(1).strip()
+                # Handle line continuations (lines starting with space/tab)
+                # ICS format allows long values to wrap with leading whitespace
+                event[field] = value
+
+        # Convert datetime strings to ISO format
+        for dt_field in ["dtstart", "dtend"]:
+            if dt_field in event:
+                event[dt_field] = self._ics_datetime_to_iso(event[dt_field])
+
+        # Rename for clarity
+        if "dtstart" in event:
+            event["start"] = event.pop("dtstart")
+        if "dtend" in event:
+            event["end"] = event.pop("dtend")
+        if "summary" in event:
+            event["title"] = event.pop("summary")
+
+        return event if event.get("title") else None
+
+    def _ics_datetime_to_iso(self, ics_dt: str) -> str:
+        """Convert ICS datetime (20260131T143000Z) to ISO format."""
+        try:
+            # Handle with or without Z suffix
+            if ics_dt.endswith("Z"):
+                dt = datetime.strptime(ics_dt, "%Y%m%dT%H%M%SZ")
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = datetime.strptime(ics_dt, "%Y%m%dT%H%M%S")
+                # Assume UTC if no timezone specified
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.isoformat().replace("+00:00", "Z")
+        except Exception:
+            return ics_dt  # Return as-is if parsing fails

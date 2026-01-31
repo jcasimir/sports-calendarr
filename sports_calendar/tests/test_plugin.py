@@ -278,3 +278,201 @@ class TestFileStorage(TestPlugin):
         finally:
             plugin_module.DATA_DIR = original_dir
             plugin_module.CALENDARS_FILE = original_file
+
+
+class TestICSParsing(TestPlugin):
+    """Test ICS calendar parsing."""
+
+    def test_parse_vevent_extracts_fields(self, plugin):
+        """Should extract standard VEVENT fields."""
+        vevent = """BEGIN:VEVENT
+UID:test-123@example.com
+SUMMARY:Team A vs Team B
+DTSTART:20260215T190000Z
+DTEND:20260215T210000Z
+LOCATION:Stadium Name
+DESCRIPTION:Championship match
+END:VEVENT"""
+
+        event = plugin._parse_vevent(vevent)
+
+        assert event["uid"] == "test-123@example.com"
+        assert event["title"] == "Team A vs Team B"
+        assert event["location"] == "Stadium Name"
+        assert event["description"] == "Championship match"
+        assert "start" in event
+        assert "end" in event
+
+    def test_parse_vevent_handles_missing_fields(self, plugin):
+        """Should handle events with only required fields."""
+        vevent = """BEGIN:VEVENT
+UID:minimal-123
+SUMMARY:Minimal Event
+DTSTART:20260301T120000Z
+END:VEVENT"""
+
+        event = plugin._parse_vevent(vevent)
+
+        assert event["title"] == "Minimal Event"
+        assert "start" in event
+        assert "location" not in event
+        assert "description" not in event
+
+    def test_parse_vevent_returns_none_without_summary(self, plugin):
+        """Should return None if no SUMMARY field."""
+        vevent = """BEGIN:VEVENT
+UID:no-title-123
+DTSTART:20260301T120000Z
+END:VEVENT"""
+
+        event = plugin._parse_vevent(vevent)
+
+        assert event is None
+
+    def test_ics_datetime_to_iso_with_z(self, plugin):
+        """Should convert ICS datetime with Z suffix."""
+        result = plugin._ics_datetime_to_iso("20260215T190000Z")
+
+        assert result == "2026-02-15T19:00:00Z"
+
+    def test_ics_datetime_to_iso_without_z(self, plugin):
+        """Should convert ICS datetime without Z suffix (assumes UTC)."""
+        result = plugin._ics_datetime_to_iso("20260215T190000")
+
+        assert result == "2026-02-15T19:00:00Z"
+
+    def test_parse_ics_extracts_multiple_events(self, plugin, mock_logger):
+        """Should extract all events from ICS content."""
+        ics_content = """BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:event-1
+SUMMARY:Game 1
+DTSTART:20260201T180000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:event-2
+SUMMARY:Game 2
+DTSTART:20260208T190000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:event-3
+SUMMARY:Game 3
+DTSTART:20260215T200000Z
+END:VEVENT
+END:VCALENDAR"""
+
+        events = plugin._parse_ics(ics_content, mock_logger)
+
+        assert len(events) == 3
+        assert events[0]["title"] == "Game 1"
+        assert events[1]["title"] == "Game 2"
+        assert events[2]["title"] == "Game 3"
+
+    def test_parse_ics_sorts_by_start_time(self, plugin, mock_logger):
+        """Should sort events by start time."""
+        ics_content = """BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:late-event
+SUMMARY:Late Game
+DTSTART:20260315T200000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:early-event
+SUMMARY:Early Game
+DTSTART:20260115T180000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:mid-event
+SUMMARY:Middle Game
+DTSTART:20260215T190000Z
+END:VEVENT
+END:VCALENDAR"""
+
+        events = plugin._parse_ics(ics_content, mock_logger)
+
+        assert events[0]["title"] == "Early Game"
+        assert events[1]["title"] == "Middle Game"
+        assert events[2]["title"] == "Late Game"
+
+
+class TestSyncCalendars(TestPlugin):
+    """Test the sync_calendars action."""
+
+    @patch.object(Plugin, "_get_calendars", return_value=[])
+    def test_sync_calendars_empty(self, mock_get, plugin, mock_context):
+        """Should handle empty calendar list."""
+        result = plugin.run("sync_calendars", {}, mock_context)
+
+        assert result["status"] == "ok"
+        assert "No calendars to sync" in result["message"]
+
+    @patch.object(Plugin, "_save_calendars", return_value=True)
+    @patch.object(Plugin, "_fetch_and_parse_ics")
+    @patch.object(Plugin, "_get_calendars")
+    def test_sync_calendars_success(self, mock_get, mock_fetch, mock_save, plugin, mock_context):
+        """Should sync all calendars and store events."""
+        mock_get.return_value = [
+            {"id": "1", "name": "Team A", "url": "https://example.com/a.ics", "events": []},
+            {"id": "2", "name": "Team B", "url": "https://example.com/b.ics", "events": []},
+        ]
+        mock_fetch.side_effect = [
+            [{"title": "Game 1", "start": "2026-02-15T19:00:00Z"}],
+            [{"title": "Game 2", "start": "2026-02-16T20:00:00Z"}, {"title": "Game 3", "start": "2026-02-17T18:00:00Z"}],
+        ]
+
+        result = plugin.run("sync_calendars", {}, mock_context)
+
+        assert result["status"] == "ok"
+        assert "2 calendar(s)" in result["message"]
+        assert "3 total events" in result["message"]
+        assert "Team A" in result["message"]
+        assert "Team B" in result["message"]
+        mock_save.assert_called_once()
+
+    @patch.object(Plugin, "_save_calendars", return_value=True)
+    @patch.object(Plugin, "_fetch_and_parse_ics")
+    @patch.object(Plugin, "_get_calendars")
+    def test_sync_calendars_handles_fetch_error(self, mock_get, mock_fetch, mock_save, plugin, mock_context):
+        """Should report errors for individual calendar failures."""
+        mock_get.return_value = [
+            {"id": "1", "name": "Good Calendar", "url": "https://example.com/good.ics", "events": []},
+            {"id": "2", "name": "Bad Calendar", "url": "https://example.com/bad.ics", "events": []},
+        ]
+        mock_fetch.side_effect = [
+            [{"title": "Game 1", "start": "2026-02-15T19:00:00Z"}],
+            Exception("Connection timeout"),
+        ]
+
+        result = plugin.run("sync_calendars", {}, mock_context)
+
+        assert result["status"] == "ok"
+        assert "Good Calendar" in result["message"]
+        assert "1 events" in result["message"]
+        assert "Bad Calendar" in result["message"]
+        assert "Error" in result["message"]
+
+    @patch("requests.get")
+    def test_fetch_and_parse_ics_makes_request(self, mock_requests, plugin, mock_logger):
+        """Should fetch ICS content from URL."""
+        mock_response = MagicMock()
+        mock_response.text = """BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:test-1
+SUMMARY:Test Game
+DTSTART:20260215T190000Z
+END:VEVENT
+END:VCALENDAR"""
+        mock_response.raise_for_status = MagicMock()
+        mock_requests.return_value = mock_response
+
+        events = plugin._fetch_and_parse_ics("https://example.com/calendar.ics", mock_logger)
+
+        mock_requests.assert_called_once_with("https://example.com/calendar.ics", timeout=30)
+        assert len(events) == 1
+        assert events[0]["title"] == "Test Game"
+
+    def test_sync_calendars_action_in_actions_list(self, plugin):
+        """Should have sync_calendars in actions list."""
+        action_ids = [a["id"] for a in plugin.actions]
+        assert "sync_calendars" in action_ids
